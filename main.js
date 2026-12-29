@@ -1,607 +1,792 @@
-(() => {
-const ID = 'mrjeffagency.phpworkstation';
-const T = '/tmp/pw';
-const A = window.acode;
-const appSettings = A.require('settings');
-function Page(title) {
-  const o = document.createElement('div');
-  o.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:99999;display:flex;flex-direction:column;background:#1e1e1e;color:#eee;padding-top:env(safe-area-inset-top,0px)';
-  const h = document.createElement('div');
-  h.style.cssText = 'display:flex;align-items:center;padding:8px 12px;background:#2b2b2b;font-weight:bold';
-  const t = document.createElement('span'); t.style.flex = '1'; t.textContent = title;
-  const x = document.createElement('button'); x.textContent = '✕'; x.style.cssText = 'border:0;border-radius:4px;padding:6px 12px;background:#555;color:#fff';
-  h.append(t, x);
-  const c = document.createElement('div'); c.style.cssText = 'flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column';
-  o.append(h, c);
-  const p = { onhide: null,
-    set body(el) { c.innerHTML = ''; c.appendChild(el); },
-    show() { document.body.appendChild(o); },
-    hide() { o.remove(); if (p.onhide) p.onhide(); } };
-  x.onclick = () => p.hide();
-  return p;
-}
-const select = A.require('select');
-const prompt = A.require('prompt');
-const alertBox = A.require('alert');
-const toast = A.require('toast');
-const fileBrowser = A.require('fileBrowser');
-const fsOperation = A.require('fsOperation');
-const sidebarApps = A.require('sidebarApps');
+(function () {
+"use strict";
 
-const DEF_CFG = { root: '', useActive: false, port: 8080, hot: false, hotSec: 3, devtools: 'off',
-  sqlLogin: false, sqlUser: 'root', sqlPass: '', adminerOwn: false, adminerUser: '', adminerPass: '', adminerBrowser: false };
-const PMA_PORT = 8081, ADM_PORT = 8082;
-const DEF_SET = { enabled: true, linter: 'gutter', snippets: true, customSnippets: false, customSnippetsFolder: '', prettier: '' };
-
-let cfg = Object.assign({}, DEF_CFG, JSON.parse(localStorage.getItem('pw.cfg') || '{}'));
-const saveCfg = () => localStorage.setItem('pw.cfg', JSON.stringify(cfg));
-const S = () => Object.assign({}, DEF_SET, appSettings.value[ID] || {});
-
-const b64 = s => btoa(unescape(encodeURIComponent(s)));
-const esc = s => String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-const ALPINE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
-const shq = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
-// Keep the payload out of the visible command line: write it to a temp file and
-// run that file. Piping encoded data straight into a shell is what security
-// scanners (rightly) flag as obfuscated execution.
-const runScript = script => `f=$(mktemp) && printf '%s' ${shq(script)} > "$f" && { sh "$f"; c=$?; rm -f "$f"; exit 0; }`;
-const sh = script => new Promise(res => {
-  try {
-    Executor.execute(`export PATH="${ALPINE_PATH}:$PATH"; ${runScript(script)}`, true).then(o => res(String(o || ''))).catch(e => res('ERR:' + e));
-  } catch (e) { res('ERR:' + e); }
-});
-const stream = (script, cb) => new Promise(res => {
-  try {
-    Executor.start(`export PATH="${ALPINE_PATH}:$PATH"; ${runScript(script)}`, (type, data) => {
-      if (type === 'exit') res(data);
-      else cb(String(data === undefined ? type : data));
-    }, true).catch(e => { cb('ERR: ' + e); res(-1); });
-  } catch (e) { cb('ERR: ' + e); res(-1); }
-});
-const writeFile = (path, content) => sh(`mkdir -p "$(dirname ${path})"; echo ${b64(content)} | base64 -d > ${path}`);
-
-// ---- paths ----
-function toAlpine(u) {
-  if (!u) return '';
-  try { u = decodeURIComponent(u); } catch (e) {}
-  if (u.startsWith('/')) return u;
-  let m = u.match(/::primary:(.*)$/) || u.match(/primary:(.*)$/);
-  if (m) return '/sdcard/' + m[1];
-  m = u.match(/^file:\/\/\/storage\/emulated\/0\/(.*)$/);
-  if (m) return '/sdcard/' + m[1];
-  m = u.match(/^file:\/\/(\/.*)$/);
-  return m ? m[1] : '';
-}
-const dirname = p => p.replace(/\/[^\/]*$/, '') || '/';
-async function resolveRoot() {
-  if (cfg.useActive) {
-    const f = editorManager.activeFile;
-    const p = f && f.uri ? toAlpine(f.uri) : '';
-    if (p) return dirname(p);
-  }
-  return cfg.root || '/sdcard';
-}
-
-// ---- support files ----
-const INJECT = `<?php if(getenv('PW_DEVTOOLS')==='eruda'){$h=implode("\\n",headers_list());if(stripos($h,'content-type')===false||stripos($h,'text/html')!==false){echo '<script src="https://cdn.jsdelivr.net/npm/eruda@3.0.1/eruda.js"></script><script>try{eruda.init()}catch(e){}</script>';}}`;
-const PMA_CFG = () => `<?php
-$cfg['blowfish_secret']='phpworkstation_secret_key_32char';
-$i=1;$cfg['Servers'][$i]['host']='127.0.0.1';$cfg['Servers'][$i]['auth_type']=${cfg.sqlLogin ? "'cookie'" : "'config'"};
-$cfg['Servers'][$i]['user']='${esc(cfg.sqlUser)}';$cfg['Servers'][$i]['password']='${esc(cfg.sqlPass)}';
-$cfg['Servers'][$i]['AllowNoPassword']=true;$cfg['AllowThirdPartyFraming']=true;$cfg['TempDir']='/tmp/pw/pma';
-`;
-const ADM_INDEX = () => `<?php
-function adminer_object(){
-  class PW extends Adminer {
-    function credentials(){ return ['127.0.0.1:3306', '${esc(cfg.adminerOwn ? cfg.adminerUser : cfg.sqlUser)}', '${esc(cfg.adminerOwn ? cfg.adminerPass : cfg.sqlPass)}']; }
-    function login($l,$p){ return true; }
-    function headers(){ return false; }
-  }
-  return new PW;
-}
-include './adminer.php';
-`;
-async function ensureFiles() {
-  await writeFile(`${T}/inject.php`, INJECT);
-  await sh(`mkdir -p ${T}/pma /opt/adminer; chmod 777 ${T}/pma`);
-  const hasPma = (await sh('[ -f /usr/share/webapps/phpmyadmin/index.php ] && echo 1')).trim() === '1';
-  if (hasPma) await writeFile(`/usr/share/webapps/phpmyadmin/config.inc.php`, PMA_CFG());
-  await writeFile(`/opt/adminer/index.php`, ADM_INDEX());
-}
-
-// ---- status ----
-const st = { dep: { php: false, sql: false, pma: false, adm: false }, server: false, sql: false, pma: false, adm: false };
-const STATUS_URLS = [
-  'file:///storage/emulated/0/.php-workstation-status.json',
-  'file:///storage/emulated/0/Download/.php-workstation-status.json'
+const PLUGIN_ID = "mrjeffagency.phpworkstation";
+const APP_ID = "php-workstation";
+const LEGACY_PLUGIN_ID = "com.mja.php-workstation";
+const ADMINER_VERSION = "6.3.4";
+const ADMINER_URL = "https://github.com/vrana/adminer/releases/download/v6.3.4/adminer-6.3.4-en.php";
+const ADMINER_SHA256 = "8893dc5c58e0528bf9f580d311f3f1bdc1765b0614b54af77871daff93b7530e";
+const DEFAULTS = {
+  root: "",
+  port: 8080,
+  hotReload: false,
+  reloadSeconds: 2,
+  devTools: false,
+  devToolsProvider: "eruda",
+  mysqlPort: 3307,
+  mysqlPassword: "",
+  linterMode: "on-save",
+  snippetsEnabled: true,
+  snippetsFolder: "",
+  prettierConfig: "",
+  preferBrowser: false,
+  adminerPort: 8081,
+};
+const BUILTIN_SNIPPETS = [
+  { caption: "php", snippet: "<?php\n$0\n", meta: "PHP opening tag" },
+  { caption: "echo", snippet: "echo $0;", meta: "Output" },
+  { caption: "function", snippet: "function ${1:name}($2): ${3:void} {\n\t$0\n}", meta: "Function" },
+  { caption: "foreach", snippet: "foreach ($${1:items} as $${2:item}) {\n\t$0\n}", meta: "Loop" },
+  { caption: "class", snippet: "class ${1:Name} {\n\t$0\n}", meta: "Class" },
+  { caption: "try", snippet: "try {\n\t$0\n} catch (\\Throwable $e) {\n\terror_log($e->getMessage());\n}", meta: "Try / catch" },
 ];
-const STATUS_SCRIPT = `
-export PATH="${ALPINE_PATH}:$PATH"
-php=0; [ -x /usr/bin/php ] && php=1
-sql=0; (command -v mariadbd || command -v mysqld) >/dev/null 2>&1 && sql=1
-pma=0; [ -f /usr/share/webapps/phpmyadmin/index.php ] && pma=1
-adm=0; [ -f /opt/adminer/adminer.php ] && adm=1
-server=0; [ -f ${T}/server.pid ] && kill -0 "$(cat ${T}/server.pid)" 2>/dev/null && server=1
-sqlrun=0; (mariadb-admin ping || mysqladmin ping) 2>/dev/null | grep -q alive && sqlrun=1
-pmaRun=0; [ -f ${T}/pma.pid ] && kill -0 "$(cat ${T}/pma.pid)" 2>/dev/null && pmaRun=1
-admRun=0; [ -f ${T}/adm.pid ] && kill -0 "$(cat ${T}/adm.pid)" 2>/dev/null && admRun=1
-json=$(printf '{"php":%s,"sql":%s,"pma":%s,"adm":%s,"server":%s,"sqlRun":%s,"pmaRun":%s,"admRun":%s,"ts":%s}' "$php" "$sql" "$pma" "$adm" "$server" "$sqlrun" "$pmaRun" "$admRun" "$(date +%s)")
-# Shared storage may be read-only for the terminal; try a user folder too and stay silent.
-for f in /sdcard/.php-workstation-status.json /sdcard/Download/.php-workstation-status.json; do
-  if { printf '%s\\n' "$json" > "$f"; } 2>/dev/null; then break; fi
-done
-`;
-async function readTerminalStatus() {
-  let best = null;
-  for (const u of STATUS_URLS) {
+const PHP_ICON = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAAEZ0lEQVR42u2d32tbZRjHv+dX05npmDMQnGOjFKrimNBtaN1wVgSVCYIMlfl7eCEoykDwH1C8UEEQCzpv7IQJiheuXmkVpihlF/6O3aKsrN1SW6dDtzY9OSfeeJHkRJPYNsk57+dzeWjLk/f5vN/nPUl7KgEAAAAAAAAAgBFYnS7g6f0XyqY34dV30pYxAtDw7hLCovFmi2DReLNFsGi82SLYND8+rMa62jTfbAksGm/2SLBpvtlpYNN8syWwWUKzsdn9ZqeATfPNlsCm+WZLwBmAMwC73+QUIAFIAHa/ySlAApAA7H6TU4AEIAEAAQABmP9mngNIABIAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEACShJv0F/jgEz0avKn6Zb72fFH5XED3SQBAAAQABAAEAO4Cuv7U3jdga88dnrb027okben8H2VNfhfok6O+fvu19b9d2bjZ1vCdrvqvdbT2Ukt//VnWqZOhxsd8Tf0cdrw+bgMruHWvp733erIqno25IWNpaNjVjt2uDo8U9c1E87d2Q8Ou7nmoR07FCqxbb2nbTkdbtzs68uaSJo6VOlYfI6CCwSFHd91XvbiVeJ708JMp9Q0093Ku3+lo36PVza9aFFva91iP1q23OlIfCVDDjbe4mvw+0AeHfc0VQmWytu7e7+nqrU5V0+5/PKUXnl1QuUHa7rrN1S+Tod5/e0mzZ0Jt6Xf0yFM9WnuZVdW0wSFX42N+2+sjAWo4N1fWoZeLKkyHCkpSYTrUW68UdW6+eiUzWUvXbHMa/ryLF8p646WiZqZClXwpnwv00XvRRm/qsztSHwLUMHGsJL+mP74vHf88OqMHrmu8wF9+WtLiQnVzCjPRQ1863Zn6EKCGman6J/Izp6PXM9nGc/vs6WgGFxfrLI5jdaQ+BGiiOZK0uBC91rum8QKf/z0qQBh0T30IUEOqt/713jX1Fr3xCWulD2ErXR8C1HnDph5XbopenyuUqS9pAuzY7crzovfW23dF72JP/BBQX9IE2JCxdOBgStmrbDmulN1o68DBlC6/onqezs+W9ePXAfUl7Y2grz4r6YY9rp570fnPuX7kULEjb7J0e32xT4DjXwQ6+q7/r4tX8qXR14vK50LqS2ICSNLHH/o6lQ908+2eNvfbSv/zadtP3wYaH/M1P1umviQLIEn5XKh8rtjS94yOLGl0ZKnh152dDvXMAxfbXh8jABAAEAAQABAA2k5TH03xtPD40ug/jJMAjABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAAEAAQABAADBOgEa/VgTdSTN9IwFIAEAAQADOAebNfxIAWhOAFEjW7icBoHUBSIHk7H4SAP6fAKRAMnb/shIACeLf/GWPACSId/M5A8DyBSAF4rv7VywBkCCezZeafERMK/A4mXg0ftXOAKRBfJq/aodAJIhH81dlBDAS4rWh2rZTEaE7k7TtUY0I3TVCOz6rEYIzEwAAAAAAAAC0h78BLZD55bCNol0AAAAASUVORK5CYII=";
+
+class PHPWorkstation {
+  constructor() {
+    this.page = null;
+    this.baseUrl = "";
+    this.container = null;
+    this.settingsDraft = null;
+    this.settingsApi = null;
+    this.state = { ...DEFAULTS };
+    this.serverProcess = null;
+    this.mysqlProcess = null;
+    this.adminerProcess = null;
+    this.serverRunning = false;
+    this.mysqlRunning = false;
+    this.adminerRunning = false;
+    this.commands = null;
+    this.sidebar = null;
+    this.reloadTimer = null;
+    this.lintTimer = null;
+    this.editorHandler = null;
+    this.boundClick = (event) => this.onClick(event);
+  }
+
+  async init(baseUrl, page, options = {}) {
+    this.page = page;
+    this.baseUrl = baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`;
+    // Remove any stylesheet left behind by an earlier inline-CSS release.
+    document.getElementById("php-workstation-style")?.remove();
+    this.settingsApi = acode.require("settings");
+    this.commands = acode.require("commands");
+    const allSettings = this.settingsApi.value || {};
+    const savedSettings = allSettings[PLUGIN_ID] || allSettings[LEGACY_PLUGIN_ID] || {};
+    this.state = { ...DEFAULTS, ...savedSettings };
+    delete this.state.mysqlLoginRequired;
+    delete this.state.mysqlUser;
+    this.saveState();
+    this.installSidebarIcon();
+    this.sidebar = acode.require("sidebarApps");
+    this.sidebar.add(
+      "php-workstation-mark",
+      APP_ID,
+      "PHP Workstation",
+      (container) => this.render(container),
+      false,
+      (container) => { this.container = container; this.render(container); },
+    );
+    this.ensureSidebarIconVisible();
+    this.commands.addCommand({
+      name: `${PLUGIN_ID}.open`,
+      description: "Open PHP Workstation",
+      bindKey: { win: "Ctrl-Alt-P", mac: "Command-Alt-P" },
+      exec: () => {
+        try { document.querySelector(`.app-icons-container [data-id="${APP_ID}"]`)?.click(); } catch (_) {}
+        if (!this.container) this.container = this.sidebar.get(APP_ID);
+        if (this.container) this.render(this.container);
+        else acode.alert("PHP Workstation", "Open the PHP icon in the sidebar.");
+        return true;
+      },
+    });
+    this.registerFormatter();
+    this.editorHandler = () => {
+      clearTimeout(this.lintTimer);
+      if (this.state.linterMode === "live") this.lintTimer = setTimeout(() => this.updateLiveLint(), 350);
+    };
+    try { editorManager.on("file-content-changed", this.editorHandler); } catch (_) {}
+    // Settings are registered alongside the lifecycle handler below.
+  }
+
+  installSidebarIcon() {
+    // Acode's SidebarApp renderer adds the base "icon" class itself. Register
+    // only the unique class name; passing "icon ..." here duplicates the class.
+    try { acode.addIcon("php-workstation-mark", PHP_ICON, { monochrome: false }); } catch (_) {}
+    // Keep a plain CSS fallback for Acode builds where addIcon is unavailable.
+    if (document.getElementById("php-workstation-sidebar-icon-style")) return;
+    const style = document.createElement("style");
+    style.id = "php-workstation-sidebar-icon-style";
+    style.textContent = `.icon.php-workstation-mark{background-image:url("${PHP_ICON}");background-position:center;background-repeat:no-repeat;background-size:24px 24px;--sidebar-icon:original}.icon.php-workstation-mark::before{content:"php"!important;display:flex!important;align-items:center;justify-content:center;width:28px;height:20px;border-radius:6px;background:#735df4;color:#fff!important;font:700 9px/1 system-ui,sans-serif!important;letter-spacing:.2px}`;
+    document.head.appendChild(style);
+  }
+
+  ensureSidebarIconVisible() {
+    // SidebarApp creates a span.icon with data-id after add() returns. Apply the
+    // raster directly as a final fallback and include a readable PHP badge in CSS.
+    const icon = document.querySelector(`.app-icons-container [data-id="${APP_ID}"]`);
+    if (!icon) return;
+    icon.title = "PHP Workstation";
+    icon.setAttribute("aria-label", "PHP Workstation");
+    icon.style.setProperty("--sidebar-icon", "original");
+    icon.style.setProperty("background-image", `url("${PHP_ICON}")`, "important");
+    icon.style.setProperty("background-position", "center", "important");
+    icon.style.setProperty("background-repeat", "no-repeat", "important");
+    icon.style.setProperty("background-size", "24px 24px", "important");
+  }
+
+  settingItems() {
+    const list = [
+      { key: "root", text: "Server document root", info: "Fixed project folder; blank uses the active PHP file's folder.", folder: true, value: this.state.root, category: "PHP server" },
+      { key: "port", text: "Server port", prompt: "Local PHP server port", promptType: "number", value: this.state.port, category: "PHP server" },
+      { key: "hotReload", text: "Preview auto-refresh", checkbox: false, value: this.state.hotReload, category: "PHP server" },
+      { key: "reloadSeconds", text: "Auto-refresh interval (seconds)", prompt: "1–30 seconds", promptType: "number", value: this.state.reloadSeconds, category: "PHP server" },
+      { key: "mysqlPort", text: "MySQL port", prompt: "Database port", promptType: "number", value: this.state.mysqlPort, category: "MySQL / MariaDB" },
+      { key: "linterMode", text: "PHP live checks", select: [["off", "Off"], ["live", "While typing (basic)"], ["on-save", "Manual / on save"]], value: this.state.linterMode, category: "Editor tools" },
+      { key: "snippetsEnabled", text: "Enable PHP snippets", checkbox: false, value: this.state.snippetsEnabled, category: "Editor tools" },
+      { key: "snippetsFolder", text: "Custom snippets folder", folder: true, value: this.state.snippetsFolder, category: "Editor tools" },
+      { key: "prettierConfig", text: "Custom Prettier config", file: true, value: this.state.prettierConfig, category: "Editor tools" },
+      { key: "preferBrowser", text: "Prefer external browser for Adminer", checkbox: false, value: this.state.preferBrowser, category: "Adminer" },
+      { key: "adminerPort", text: "Adminer port", prompt: "Adminer port", promptType: "number", value: this.state.adminerPort, category: "Adminer" },
+    ];
+    return list;
+  }
+
+  onSettingChange(key, value) {
+    this.state[key] = value;
+    this.saveState();
+    if (key === "hotReload" || key === "reloadSeconds") this.configureReload();
+    if (key === "snippetsFolder") this.ensureSnippetFile().catch((e) => this.notice("Snippets", e.message, "warning"));
+    this.refresh();
+  }
+
+  saveState() {
     try {
-      const fs = fsOperation(u);
-      if (!(await fs.exists())) continue;
-      const j = JSON.parse(await fs.readFile('utf8'));
-      if (j && (!best || Number(j.ts || 0) > Number(best.ts || 0))) best = j;
-    } catch (e) {}
+      if (!this.settingsApi) return;
+      const allSettings = this.settingsApi.value || (this.settingsApi.value = {});
+      const next = { ...(allSettings[PLUGIN_ID] || {}), ...this.state };
+      delete next.mysqlLoginRequired;
+      delete next.mysqlUser;
+      allSettings[PLUGIN_ID] = next;
+      const result = this.settingsApi.update(false);
+      if (result && typeof result.catch === "function") result.catch((error) => console.warn("PHP Workstation: settings could not be saved", error));
+    } catch (error) { console.warn("PHP Workstation: settings could not be saved", error); }
   }
-  return best;
-}
-function applyShared(shared) {
-  st.dep = { php: !!shared.php, sql: !!shared.sql, pma: !!shared.pma, adm: !!shared.adm };
-  st.server = !!shared.server; st.sql = !!shared.sqlRun; st.pma = !!shared.pmaRun; st.adm = !!shared.admRun;
-  renderDash();
-}
-async function refreshStatus(force) {
-  const shared = await readTerminalStatus();
-  const age = shared && shared.ts ? Date.now() / 1000 - Number(shared.ts) : Infinity;
-  // Trust the terminal's status file only while it is fresh; otherwise verify live
-  // so processes killed by Android are not shown as running forever.
-  if (shared && Math.abs(age) < 8 && !force) { applyShared(shared); return; }
-  const o = await sh(`
-([ -x /usr/bin/php ] || command -v php >/dev/null 2>&1) && echo php=1
-(command -v mariadbd || command -v mysqld) >/dev/null 2>&1 && echo sql=1
-[ -f /usr/share/webapps/phpmyadmin/index.php ] && echo pma=1
-[ -f /opt/adminer/adminer.php ] && echo adm=1
-for n in server pma adm; do [ -f ${T}/$n.pid ] && kill -0 $(cat ${T}/$n.pid) 2>/dev/null && echo run_$n=1; done
-(mariadb-admin ping || mysqladmin ping) 2>/dev/null | grep -q alive && echo run_sql=1
-true`);
-  if (o.startsWith('ERR:')) { if (shared) applyShared(shared); return; }
-  st.dep = { php: /(^|\n)php=1/.test(o), sql: /(^|\n)sql=1/.test(o), pma: /(^|\n)pma=1/.test(o), adm: /(^|\n)adm=1/.test(o) };
-  st.server = /run_server=1/.test(o); st.pma = /run_pma=1/.test(o); st.adm = /run_adm=1/.test(o); st.sql = /run_sql=1/.test(o);
-  renderDash();
-}
 
-// ---- install ----
-const INSTALL_SCRIPT = `
-set -e
-command -v apk >/dev/null 2>&1 || { echo "apk not found in the Acode Alpine terminal"; exit 1; }
-apk update
-V=""
-for v in 85 84 83 82 81; do if apk add --no-cache php$v; then V=$v; break; fi; done
-if [ -z "$V" ]; then echo "PHP install failed: no supported PHP package was installed"; exit 1; fi
-for e in session mysqli pdo pdo_mysql mbstring json curl xml dom openssl ctype iconv zip gd fileinfo tokenizer simplexml xmlwriter xmlreader phar sodium bz2; do apk add --no-cache php$V-$e || true; done
-ln -sf /usr/bin/php$V /usr/bin/php
-apk add --no-cache mariadb mariadb-client mariadb-common curl wget
-apk add --no-cache phpmyadmin || echo "phpMyAdmin package not available; Adminer will still be installed"
-mkdir -p /opt/adminer
-if [ ! -s /opt/adminer/adminer.php ]; then wget -O /opt/adminer/adminer.php https://www.adminer.org/latest-mysql.php || curl -L -o /opt/adminer/adminer.php https://www.adminer.org/latest-mysql.php || { echo "Adminer download failed"; exit 1; }; fi
-mkdir -p /run/mysqld; chown mysql:mysql /run/mysqld 2>/dev/null || true
-[ -d /var/lib/mysql/mysql ] || mariadb-install-db --user=mysql --datadir=/var/lib/mysql
-`;
-const SUPPORT_FILES_SCRIPT = () => `
-mkdir -p ${T}/pma /opt/adminer
-chmod 777 ${T}/pma
-echo ${b64(INJECT)} | base64 -d > ${T}/inject.php
-if [ -f /usr/share/webapps/phpmyadmin/index.php ]; then echo ${b64(PMA_CFG())} | base64 -d > /usr/share/webapps/phpmyadmin/config.inc.php; fi
-echo ${b64(ADM_INDEX())} | base64 -d > /opt/adminer/index.php`;
-
-
-let runtimeTerminal = null;
-async function openSetupTerminal() {
-  if (runtimeTerminal) return runtimeTerminal;
-  let term;
-  try { term = A.require('terminal'); } catch (e) { throw new Error('Acode terminal API is not available: ' + e); }
-  if (!term) throw new Error('Acode terminal API is not available');
-  let inst;
-  if (typeof term.createServer === 'function') {
-    inst = await term.createServer({ name: 'PHP Workstation' });
-  } else if (typeof term.create === 'function') {
-    inst = await term.create({ name: 'PHP Workstation', serverMode: true });
-  } else {
-    throw new Error('This Acode version does not expose createServer/create for a server terminal');
+  render(container) {
+    if (!container) return;
+    this.container = container;
+    container.classList.add("pw-sidebar-container", "scroll");
+    container.removeEventListener("click", this.boundClick);
+    container.addEventListener("click", this.boundClick);
+    container.innerHTML = `
+      <div class="pw-root">
+        <header class="pw-head"><div><div class="pw-eyebrow">LOCAL DEVELOPMENT</div><h1>PHP Workstation</h1><div class="pw-sub">Your mobile PHP workspace</div></div><button class="pw-icon-btn" data-action="settings" aria-label="Settings" title="Plugin settings">⚙</button></header>
+        <section class="pw-settings-overlay" id="pw-settings-overlay" hidden>
+          <header class="pw-settings-head"><div><div class="pw-eyebrow">CONFIGURATION</div><h2>PHP Workstation settings</h2></div><button class="pw-icon-btn" data-action="settings-close" aria-label="Close settings">×</button></header>
+          <p class="pw-settings-help">The Acode Store page is for plugin details. Configure this plugin here, or under Acode → Settings → Plugins.</p>
+          <div class="pw-settings-list">
+            <div class="pw-setting-row"><label>Document root<span class="pw-setting-value" data-setting-path="root"></span></label><button class="pw-small" data-action="settings-folder" data-key="root">Choose folder</button></div>
+            <label class="pw-setting-field">PHP server port<input data-setting="port" type="number" inputmode="numeric" min="1" max="65535"></label>
+            <label class="pw-setting-check"><input data-setting="hotReload" type="checkbox"> Auto-refresh preview</label>
+            <label class="pw-setting-field">Refresh interval (seconds)<input data-setting="reloadSeconds" type="number" inputmode="numeric" min="1" max="30"></label>
+            <label class="pw-setting-field">MySQL / MariaDB port<input data-setting="mysqlPort" type="number" inputmode="numeric" min="1" max="65535"></label>
+            <label class="pw-setting-field">Database root password (required)<input data-setting="mysqlPassword" type="password" autocomplete="new-password" required></label>
+            <p class="pw-settings-help">The MariaDB root account is always password-protected. Set this password before starting the database.</p>
+            <label class="pw-setting-field">Adminer port<input data-setting="adminerPort" type="number" inputmode="numeric" min="1" max="65535"></label>
+            <label class="pw-setting-check"><input data-setting="preferBrowser" type="checkbox"> Open Adminer in external browser</label>
+            <label class="pw-setting-field">PHP live checks<select data-setting="linterMode"><option value="off">Off</option><option value="live">While typing (basic)</option><option value="on-save">Manual / on save</option></select></label>
+            <label class="pw-setting-check"><input data-setting="snippetsEnabled" type="checkbox"> Enable PHP snippets</label>
+            <div class="pw-setting-row"><label>Custom snippets folder<span class="pw-setting-value" data-setting-path="snippetsFolder"></span></label><button class="pw-small" data-action="settings-folder" data-key="snippetsFolder">Choose folder</button></div>
+            <div class="pw-setting-row"><label>Prettier config file<span class="pw-setting-value" data-setting-path="prettierConfig"></span></label><button class="pw-small" data-action="settings-file" data-key="prettierConfig">Choose file</button></div>
+          </div>
+          <div class="pw-settings-actions"><button class="pw-secondary" data-action="settings-close">Cancel</button><button class="pw-primary" data-action="settings-save">Save settings</button></div>
+        </section>
+        <div class="pw-runtime"><span class="pw-pulse"></span><span id="pw-runtime-label">Checking Acode runtime…</span><button class="pw-link" data-action="runtime">Details</button></div>
+        <section class="pw-card"><div class="pw-card-head"><div class="pw-card-icon purple">⌘</div><div class="pw-title-wrap"><h2>PHP local server</h2><span class="pw-status" id="pw-server-status">Stopped</span></div><button class="pw-gear" data-action="server-settings" title="Server settings">⚙</button></div>
+          <div class="pw-path-row"><span class="pw-path" id="pw-root-label">Active PHP file folder</span><button class="pw-small" data-action="pick-root">Change</button></div>
+          <div class="pw-port">http://127.0.0.1:<b id="pw-port-label">${this.state.port}</b></div>
+          <div class="pw-actions"><button class="pw-primary" data-action="server-toggle" id="pw-server-toggle">Start server</button><button class="pw-secondary" data-action="preview">Preview</button><button class="pw-secondary" data-action="external">Browser</button></div>
+        </section>
+        <section class="pw-card"><div class="pw-card-head"><div class="pw-card-icon green">▤</div><div class="pw-title-wrap"><h2>MySQL / MariaDB</h2><span class="pw-status" id="pw-mysql-status">Not running</span></div><button class="pw-gear" data-action="mysql-settings" title="MySQL settings">⚙</button></div><p class="pw-copy">Start the database engine in Acode’s Alpine terminal environment.</p><div class="pw-actions"><button class="pw-primary green-btn" data-action="mysql-toggle" id="pw-mysql-toggle">Start database</button><button class="pw-secondary" data-action="mysql-test">Test connection</button></div></section>
+        <section class="pw-card"><div class="pw-card-head"><div class="pw-card-icon blue">↗</div><div class="pw-title-wrap"><h2>Database tools</h2><span class="pw-status" id="pw-adminer-status">Adminer ready on demand</span></div><button class="pw-gear" data-action="adminer-settings" title="Adminer settings">⚙</button></div><p class="pw-copy">Download and launch Adminer when you first need it. Connect with the database settings above.</p><div class="pw-actions"><button class="pw-primary blue-btn" data-action="adminer-open">Open Adminer</button><button class="pw-secondary" data-action="phpmyadmin-info">phpMyAdmin info</button></div></section>
+        <section class="pw-card"><div class="pw-card-head"><div class="pw-card-icon amber">✓</div><div class="pw-title-wrap"><h2>PHP checks</h2><span class="pw-status" id="pw-lint-status">Ready</span></div></div><p class="pw-copy">Fast editor checks while typing, plus PHP’s syntax checker for the saved active file.</p><div class="pw-actions"><button class="pw-primary amber-btn" data-action="lint">Check active file</button><button class="pw-secondary" data-action="run-file">Run in terminal</button></div><div class="pw-lint-result" id="pw-lint-result" hidden></div></section>
+        <section class="pw-card"><div class="pw-card-head"><div class="pw-card-icon rose">✎</div><div class="pw-title-wrap"><h2>Formatter & snippets</h2><span class="pw-status">PHP tools</span></div></div><div class="pw-actions"><button class="pw-primary rose-btn" data-action="format">Format PHP</button><button class="pw-secondary" data-action="snippets">Insert snippet</button></div><div class="pw-note">Formatting uses Prettier + <code>prettier-plugin-php</code> when installed in the Alpine environment.</div></section>
+        <section class="pw-preview-card"><div class="pw-preview-head"><div><h2>Live preview</h2><span id="pw-preview-url">No preview loaded</span></div><div class="pw-actions-inline"><button class="pw-gear" data-action="back" title="Back">‹</button><button class="pw-gear" data-action="forward" title="Forward">›</button><button class="pw-gear" data-action="preview" title="Refresh">↻</button></div></div><div class="pw-device-row"><button class="pw-device selected" data-action="mobile-width">Mobile</button><button class="pw-device" data-action="desktop-width">Desktop</button><label><input id="pw-hot-reload" type="checkbox" ${this.state.hotReload ? "checked" : ""}> Auto refresh</label></div><div id="pw-frame-wrap" class="pw-frame-wrap"><iframe id="pw-frame" title="PHP local preview" sandbox="allow-scripts allow-forms allow-same-origin" referrerpolicy="no-referrer"></iframe></div></section>
+        <div class="pw-foot">PHP Workstation · Local-only development · <button class="pw-link" data-action="help">Help & dependencies</button></div>
+      </div>`;
+    this.injectStyles();
+    const check = container.querySelector("#pw-hot-reload");
+    check?.addEventListener("change", () => { this.state.hotReload = check.checked; this.saveState(); this.configureReload(); });
+    this.refresh();
+    this.configureReload();
+    if (this.state.linterMode === "live") this.updateLiveLint();
   }
-  if (!inst || inst.id === undefined) throw new Error('Acode did not return a server terminal session');
-  if (typeof term.write !== 'function') throw new Error('Acode terminal write API is not available');
-  runtimeTerminal = { term, id: inst.id };
-  return runtimeTerminal;
-}
 
-async function install() {
-  const log = logPage('Install / Check');
-  log.add('Opening Acode server terminal...\n');
-  let session;
-  try { session = await openSetupTerminal(); }
-  catch (e) { log.add('Could not open the Acode server terminal: ' + String(e) + '\n'); return; }
-
-  // Run the package check and install in the same visible Alpine terminal session.
-  const installScript = `${INSTALL_SCRIPT}\n${SUPPORT_FILES_SCRIPT()}\n${STATUS_SCRIPT}\necho "INSTALL FINISHED"`;
-  await writeFile(`${T}/install-pw.sh`, installScript);
-  log.add('Starting setup in the visible Acode Alpine terminal. Watch that terminal for errors and keep it open until it prints INSTALL FINISHED.\n');
-  try { session.term.write(session.id, `/bin/sh ${T}/install-pw.sh; rm -f ${T}/install-pw.sh\r\n`); }
-  catch (e) { log.add('Could not send the install script to the Acode terminal: ' + String(e) + '\n'); return; }
-  log.add('Installer command sent. The dashboard will recheck package status when you return.\n');
-}
-
-// ---- server ----
-async function startServer() {
-  const root = await resolveRoot();
-  let session;
-  try { session = await openSetupTerminal(); }
-  catch (e) { return alertBox('PHP Workstation', String(e)); }
-  const script = `
-export PATH="${ALPINE_PATH}:$PATH"
-if [ ! -x /usr/bin/php ]; then echo "ERROR: PHP is not executable at /usr/bin/php in the Acode terminal"; ${STATUS_SCRIPT}; exit 1; fi
-mkdir -p ${T}
-echo ${b64(INJECT)} | base64 -d > ${T}/inject.php
-if [ -f ${T}/server.pid ]; then kill "$(cat ${T}/server.pid)" 2>/dev/null || true; fi
-cd ${shq(root)} || { echo "ERROR: document root could not be opened"; ${STATUS_SCRIPT}; exit 1; }
-PW_DEVTOOLS=${shq(cfg.devtools)} setsid nohup /usr/bin/php -S 0.0.0.0:${Number(cfg.port) || 8080} -t ${shq(root)} -d auto_append_file=${T}/inject.php -d display_errors=1 >${T}/server.log 2>&1 </dev/null &
-pid=$!
-echo "$pid" > ${T}/server.pid
-sleep 1
-if kill -0 "$pid" 2>/dev/null; then echo "PHP_SERVER_STARTED port=${Number(cfg.port) || 8080}"; else echo "PHP_SERVER_FAILED"; cat ${T}/server.log 2>/dev/null || true; fi
-${STATUS_SCRIPT}`;
-  await writeFile(`${T}/server-pw.sh`, script);
-  try { session.term.write(session.id, `/bin/sh ${T}/server-pw.sh; rm -f ${T}/server-pw.sh\r\n`); }
-  catch (e) { return alertBox('PHP Workstation', 'Could not send the server command to Acode Terminal: ' + String(e)); }
-  toast('PHP server command sent to Acode Terminal; check its output.', 3500);
-  await new Promise(r => setTimeout(r, 1800));
-  await refreshStatus();
-}
-const stopSvc = async n => {
-  if (n === 'server') {
-    let session;
-    try { session = await openSetupTerminal(); }
-    catch (e) { return alertBox('PHP Workstation', String(e)); }
-    const script = `export PATH="${ALPINE_PATH}:$PATH"; if [ -f ${T}/server.pid ]; then kill "$(cat ${T}/server.pid)" 2>/dev/null || true; rm -f ${T}/server.pid; fi; echo "PHP_SERVER_STOPPED"; ${STATUS_SCRIPT}`;
-    await writeFile(`${T}/stop-pw.sh`, script);
-    try { session.term.write(session.id, `/bin/sh ${T}/stop-pw.sh; rm -f ${T}/stop-pw.sh\r\n`); }
-    catch (e) { return alertBox('PHP Workstation', 'Could not send the stop command to Acode Terminal: ' + String(e)); }
-    await new Promise(r => setTimeout(r, 900));
-    await refreshStatus();
-    return;
+  injectStyles() {
+    const id = "php-workstation-main-css";
+    if (document.getElementById(id)) return;
+    const link = document.createElement("link");
+    link.id = id;
+    link.rel = "stylesheet";
+    link.href = `${this.baseUrl}styles/main.css`;
+    link.onerror = () => console.error("PHP Workstation: unable to load", link.href);
+    document.head.appendChild(link);
   }
-  await sh(`[ -f ${T}/${n}.pid ] && kill $(cat ${T}/${n}.pid) 2>/dev/null; rm -f ${T}/${n}.pid; ${STATUS_SCRIPT}`);
-  await refreshStatus();
-};
-async function startWeb(name, dir, port) {
-  if (!st.dep.php) return toast('PHP not installed', 2500);
-  await ensureFiles();
-  await sh(`[ -f ${T}/${name}.pid ] && kill $(cat ${T}/${name}.pid) 2>/dev/null
-rm -f ${T}/${name}.pid
-cd ${shq(dir)} || { echo "ERROR: web root not found"; exit 1; }
-setsid nohup /usr/bin/php -S 127.0.0.1:${port} -t ${shq(dir)} >${T}/${name}.log 2>&1 </dev/null &
-echo $! > ${T}/${name}.pid
-sleep 0.5
-${STATUS_SCRIPT}`);
-  await new Promise(r => setTimeout(r, 300));
-  await refreshStatus();
-}
 
-// ---- mysql ----
-async function startSql() {
-  if (!st.dep.sql) return toast('MariaDB not installed. Tap Install / Check', 3000);
-  toast('Starting MySQL...', 2000);
-  await sh(`export PATH="${ALPINE_PATH}:$PATH"
-mkdir -p /run/mysqld; chown mysql:mysql /run/mysqld 2>/dev/null
-[ -d /var/lib/mysql/mysql ] || mariadb-install-db --user=mysql --datadir=/var/lib/mysql >/dev/null 2>&1
-setsid nohup mysqld_safe --user=mysql --datadir=/var/lib/mysql --bind-address=127.0.0.1 >${T}/mysql.log 2>&1 </dev/null &
-i=0; while [ $i -lt 20 ]; do (mariadb-admin ping || mysqladmin ping) 2>/dev/null | grep -q alive && break; i=$((i+1)); sleep 1; done
-${STATUS_SCRIPT}`);
-  await refreshStatus();
-  if (st.sql) await applyGrants(true);
-  else alertBox('MySQL', 'MariaDB did not start. Open MySQL ⚙ → Open log for details.');
-}
-async function stopSql() {
-  await sh(`(mariadb-admin shutdown || mysqladmin shutdown) 2>/dev/null; pkill mysqld 2>/dev/null; sleep 1; ${STATUS_SCRIPT}`);
-  await new Promise(r => setTimeout(r, 500)); await refreshStatus();
-}
-async function applyGrants(quiet) {
-  const u = esc(cfg.sqlUser), p = esc(cfg.sqlLogin ? cfg.sqlPass : '');
-  const q = `CREATE USER IF NOT EXISTS '${u}'@'localhost' IDENTIFIED BY '${p}'; CREATE USER IF NOT EXISTS '${u}'@'127.0.0.1' IDENTIFIED BY '${p}'; ALTER USER '${u}'@'localhost' IDENTIFIED BY '${p}'; ALTER USER '${u}'@'127.0.0.1' IDENTIFIED BY '${p}'; GRANT ALL ON *.* TO '${u}'@'localhost' WITH GRANT OPTION; GRANT ALL ON *.* TO '${u}'@'127.0.0.1' WITH GRANT OPTION; FLUSH PRIVILEGES;`;
-  const run = pass => `echo ${b64(q)} | base64 -d | mariadb -u root ${pass} 2>&1`;
-  const passArg = cfg.sqlPass ? `-p${shq(cfg.sqlPass)}` : '';
-  const o = await sh(`${run(passArg)} || ${run('')}`);
-  if (!quiet) alertBox('MySQL', o.trim() || 'Grants applied.');
-}
-async function testSql() {
-  const o = await sh(`mariadb -h 127.0.0.1 -u ${shq(cfg.sqlUser)} ${cfg.sqlPass ? `-p${shq(cfg.sqlPass)}` : ''} -e "SELECT VERSION() AS version;" 2>&1`);
-  alertBox('Test connection', o.trim());
-}
-
-// ---- preview ----
-let pv = null;
-function openPreview(url) {
-  url = url || `http://127.0.0.1:${cfg.port}/`;
-  const home = url;
-  const page = Page('PHP Preview');
-  const wrap = document.createElement('div');
-  wrap.style.cssText = 'display:flex;flex-direction:column;flex:1;min-height:0;';
-  wrap.innerHTML = `<div style="display:flex;gap:4px;padding:4px;background:var(--secondary-color);align-items:center">
-<button data-a=back>◀</button><button data-a=fwd>▶</button><button data-a=home>⌂</button>
-<input style="flex:1;min-width:0;padding:4px;border-radius:4px;border:1px solid var(--border-color);background:var(--popup-background-color);color:var(--popup-text-color)">
-<button data-a=go>↻</button><button data-a=w>📱</button><button data-a=ext>↗</button></div>
-<div style="flex:1;overflow:auto;display:flex;justify-content:center;background:#888"><iframe style="border:0;width:100%;height:100%;background:#fff"></iframe></div>`;
-  const input = wrap.querySelector('input'), fr = wrap.querySelector('iframe'), box = fr.parentNode;
-  wrap.querySelectorAll('button').forEach(b => b.style.cssText = 'padding:6px 9px;border:0;border-radius:4px;background:var(--primary-color);color:var(--primary-text-color)');
-  const nav = u => { input.value = u; fr.src = u; };
-  let mobile = false, timer = null;
-  wrap.onclick = e => {
-    const a = e.target.dataset && e.target.dataset.a;
-    if (!a) return;
-    if (a === 'back') try { fr.contentWindow.history.back(); } catch (x) {}
-    if (a === 'fwd') try { fr.contentWindow.history.forward(); } catch (x) {}
-    if (a === 'home') nav(home);
-    if (a === 'go') nav(input.value.startsWith('http') ? input.value : 'http://127.0.0.1:' + cfg.port + '/' + input.value.replace(/^\//, ''));
-    if (a === 'w') { mobile = !mobile; fr.style.width = mobile ? '390px' : '100%'; e.target.textContent = mobile ? '🖥' : '📱'; }
-    if (a === 'ext') window.open(input.value, '_system');
-  };
-  input.onkeydown = e => { if (e.key === 'Enter') wrap.querySelector('[data-a=go]').click(); };
-  page.body = wrap;
-  page.onhide = () => { clearInterval(timer); pv = null; };
-  page.show();
-  nav(url);
-  if (cfg.hot) timer = setInterval(() => { try { fr.src = fr.src; } catch (e) {} }, Math.max(1, cfg.hotSec) * 1000);
-  pv = { fr, nav };
-}
-const openWeb = (port, inApp, path) => {
-  const url = `http://127.0.0.1:${port}/${path || ''}`;
-  if (inApp) openPreview(url); else window.open(url, '_system');
-};
-
-// ---- log page ----
-function logPage(title) {
-  const page = Page(title);
-  const pre = document.createElement('pre');
-  pre.style.cssText = 'padding:10px;white-space:pre-wrap;word-break:break-word;font-size:12px;user-select:text;';
-  page.body = pre; page.show();
-  return { add: t => { pre.textContent += t + (t.endsWith('\n') ? '' : '\n'); pre.parentNode && (pre.parentNode.scrollTop = 1e9); } };
-}
-async function showLog(name) { const l = logPage(name + ' log'); l.add(await sh(`tail -n 200 ${T}/${name}.log 2>&1`)); }
-
-const getCode = () => { const ed = editorManager.editor; return typeof ed.getValue === 'function' ? ed.getValue() : (ed.state && ed.state.doc ? ed.state.doc.toString() : ''); };
-const setCode = t => { const ed = editorManager.editor; if (typeof ed.setValue === 'function') { const p = ed.getCursorPosition(); ed.setValue(t, -1); ed.moveCursorToPosition(p); } else if (ed.dispatch) ed.dispatch({ changes: { from: 0, to: ed.state.doc.length, insert: t } }); };
-// ---- run / lint ----
-async function runFile() {
-  const f = editorManager.activeFile;
-  const p = f && f.uri ? toAlpine(f.uri) : '';
-  if (!p) return toast('Open a saved PHP file in shared storage', 3000);
-  const l = logPage('php ' + f.filename);
-  l.add(await sh(`cd "${dirname(p)}"; php "${p}" 2>&1`));
-}
-let lintTimer = null;
-const aceMarks = new WeakMap();
-// CodeMirror 6 editor (current Acode) exposes state/dispatch; legacy Ace exposes session.
-const cmView = () => { const ed = editorManager.editor; return ed && ed.state && ed.state.doc && typeof ed.dispatch === 'function' ? ed : null; };
-function cmLintApi() {
-  let api = null;
-  try { api = A.require('@codemirror/lint'); } catch (e) {}
-  if (!api || typeof api.setDiagnostics !== 'function') { try { const cm = A.require('codemirror'); api = cm && cm.lint; } catch (e) {} }
-  return api && typeof api.setDiagnostics === 'function' ? api : null;
-}
-function applyCmDiagnostics(msg, lineNo) {
-  const ed = cmView(); if (!ed) return false;
-  const api = cmLintApi(); if (!api) return false;
-  const diags = [];
-  if (msg) {
-    const n = Math.min(Math.max(1, +lineNo || 1), ed.state.doc.lines);
-    const line = ed.state.doc.line(n);
-    diags.push({ from: line.from, to: line.to, severity: 'error', message: msg });
+  async onClick(event) {
+    const button = event.target.closest("[data-action]");
+    if (!button) return;
+    const action = button.dataset.action;
+    try {
+      if (action === "settings" || action.endsWith("-settings")) return this.openSettings(action);
+      if (action === "settings-close") return this.closeSettings();
+      if (action === "settings-save") return this.savePanelSettings();
+      if (action === "settings-folder" || action === "settings-file") return this.pickSettingsPath(button.dataset.key, action === "settings-file");
+      if (action === "pick-root") return this.pickRoot();
+      if (action === "server-toggle") return this.serverRunning ? this.stopServer() : this.startServer();
+      if (action === "mysql-toggle") return this.mysqlRunning ? this.stopMysql() : this.startMysql();
+      if (action === "adminer-open") return this.openAdminer();
+      if (action === "mysql-test") return this.testMysql();
+      if (action === "preview") return this.loadPreview();
+      if (action === "external") return this.openExternal();
+      if (action === "run-file") return this.runCurrentFile();
+      if (action === "lint") return this.lintActiveFile();
+      if (action === "format") return this.formatActiveFile();
+      if (action === "snippets") return this.showSnippets();
+      if (action === "phpmyadmin-info") return this.phpMyAdminInfo();
+      if (action === "back") return this.history(-1);
+      if (action === "forward") return this.history(1);
+      if (action === "mobile-width") return this.setDeviceWidth(false);
+      if (action === "desktop-width") return this.setDeviceWidth(true);
+      if (action === "help" || action === "runtime") return this.showHelp();
+    } catch (error) { this.notice("PHP Workstation", error?.message || String(error), "error"); }
   }
-  try { ed.dispatch(api.setDiagnostics(ed.state, diags)); return true; } catch (e) { return false; }
-}
-async function lint() {
-  const s = S(); const f = editorManager.activeFile;
-  if (!s.enabled || !f || !/\.php$/i.test(f.filename || '')) return;
-  if (s.linter === 'off') { applyCmDiagnostics(null); return; }
-  if (!st.dep.php) return;
-  const code = getCode();
-  const o = await sh(`echo ${b64(code)} | base64 -d | /usr/bin/php -l 2>&1`);
-  const m = o.match(/(?:Parse|Fatal) error:\s*(.*?) in .*? on line (\d+)/i);
-  if (cmView()) { applyCmDiagnostics(m ? m[1] : null, m && m[2]); return; }
-  const sess = editorManager.editor.session;
-  if (!sess) { if (m) toast(m[1].slice(0, 120), 3000); return; }
-  sess.clearAnnotations();
-  (aceMarks.get(sess) || []).forEach(k => sess.removeMarker(k)); aceMarks.set(sess, []);
-  if (!m) return;
-  const row = Math.max(0, +m[2] - 1);
-  if (s.linter === 'gutter' || s.linter === 'both') sess.setAnnotations([{ row, column: 0, text: m[1], type: 'error' }]);
-  if (s.linter === 'inline' || s.linter === 'both') {
-    try { const R = ace.require('ace/range').Range; const marks = aceMarks.get(sess) || []; marks.push(sess.addMarker(new R(row, 0, row, 1e3), 'ace_error-line', 'fullLine')); aceMarks.set(sess, marks); } catch (e) {}
+
+  refresh() {
+    if (!this.container) return;
+    const el = (selector) => this.container.querySelector(selector);
+    const root = this.state.root || this.activeFolder() || "Active PHP file folder";
+    if (el("#pw-root-label")) el("#pw-root-label").textContent = root;
+    if (el("#pw-port-label")) el("#pw-port-label").textContent = this.state.port;
+    if (el("#pw-server-status")) el("#pw-server-status").textContent = this.serverRunning ? `Running · port ${this.state.port}` : "Stopped";
+    if (el("#pw-server-toggle")) el("#pw-server-toggle").textContent = this.serverRunning ? "Stop server" : "Start server";
+    if (el("#pw-mysql-status")) el("#pw-mysql-status").textContent = this.mysqlRunning ? `Running · port ${this.state.mysqlPort}` : "Not running";
+    if (el("#pw-mysql-toggle")) el("#pw-mysql-toggle").textContent = this.mysqlRunning ? "Stop database" : "Start database";
+    if (el("#pw-adminer-status")) el("#pw-adminer-status").textContent = this.adminerRunning ? `Running · port ${this.state.adminerPort}` : "Adminer ready on demand";
+    const runtime = globalThis.Executor ? "Acode terminal runtime detected" : "Acode terminal runtime not available";
+    if (el("#pw-runtime-label")) el("#pw-runtime-label").textContent = runtime;
   }
-}
-const lintSoon = () => { clearTimeout(lintTimer); lintTimer = setTimeout(lint, 700); };
 
-// ---- formatter ----
-const loadJs = src => new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
-async function formatPhp() {
-  if (!window.prettier) await loadJs('https://cdn.jsdelivr.net/npm/prettier@3.3.3/standalone.js');
-  if (!window.prettierPlugins || !prettierPlugins.php) await loadJs('https://cdn.jsdelivr.net/npm/@prettier/plugin-php@0.22.4/standalone.js');
-  let opts = { tabWidth: 4, printWidth: 100, singleQuote: true, trailingComma: 'none', braceStyle: '1tbs' };
-  try { if (S().prettier) Object.assign(opts, JSON.parse(S().prettier)); } catch (e) { toast('Invalid Prettier JSON', 3000); }
-  const out = await prettier.format(getCode(), Object.assign(opts, { parser: 'php', plugins: [prettierPlugins.php] }));
-  setCode(out);
-}
+  async getExecutor() {
+    const ex = globalThis.Executor;
+    if (!ex || typeof ex.start !== "function") throw new Error("Acode's Terminal/Executor API is unavailable. Install or enable Acode's terminal runtime, then reopen this panel.");
+    return ex;
+  }
 
-// ---- snippets ----
-const SNIPS = [
-  { caption: 'php', snippet: '<?php\n$0\n?>' }, { caption: 'echo', snippet: 'echo ${1:\'\'};$0' },
-  { caption: 'func', snippet: 'function ${1:name}(${2}) {\n\t$0\n}' }, { caption: 'class', snippet: 'class ${1:Name}\n{\n\tpublic function __construct(${2})\n\t{\n\t\t$0\n\t}\n}' },
-  { caption: 'foreach', snippet: 'foreach ($${1:arr} as $${2:v}) {\n\t$0\n}' }, { caption: 'for', snippet: 'for ($${1:i} = 0; $${1:i} < ${2:n}; $${1:i}++) {\n\t$0\n}' },
-  { caption: 'if', snippet: 'if (${1:cond}) {\n\t$0\n}' }, { caption: 'ifelse', snippet: 'if (${1:cond}) {\n\t$2\n} else {\n\t$0\n}' },
-  { caption: 'try', snippet: 'try {\n\t$1\n} catch (Exception $e) {\n\t$0\n}' }, { caption: 'pdo', snippet: '$pdo = new PDO(\'mysql:host=127.0.0.1;dbname=${1:db};charset=utf8mb4\', \'${2:root}\', \'${3}\');\n$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);$0' },
-  { caption: 'mysqli', snippet: '$db = new mysqli(\'127.0.0.1\', \'${1:root}\', \'${2}\', \'${3:db}\');\nif ($db->connect_error) { die($db->connect_error); }$0' },
-  { caption: 'json', snippet: 'header(\'Content-Type: application/json\');\necho json_encode(${1:$data});$0' }, { caption: 'post', snippet: '$${1:v} = $_POST[\'${2:key}\'] ?? \'\';$0' },
-  { caption: 'session', snippet: 'session_start();\n$0' }, { caption: 'vd', snippet: 'echo \'<pre>\'; var_dump(${1}); echo \'</pre>\';$0' }
-];
-let regSnips = [];
-async function loadSnippets() {
-  try {
-    const { snippetManager } = ace.require('ace/snippets');
-    if (regSnips.length) snippetManager.unregister(regSnips, 'php');
-    regSnips = [];
-    const s = S();
-    if (!s.enabled || !s.snippets) return;
-    let list = SNIPS.slice();
-    if (s.customSnippets && s.customSnippetsFolder) {
-      const path = s.customSnippetsFolder.replace(/\/$/, '') + '/php_snippets.json';
-      const fs = fsOperation(path);
-      if (!(await fs.exists())) await fsOperation(s.customSnippetsFolder).createFile('php_snippets.json', JSON.stringify({ php: [{ caption: 'myfunc', snippet: 'function myFunc() {\n\t$0\n}', meta: 'snippet' }] }, null, 2));
-      const txt = await fsOperation(path).readFile('utf8');
-      list = list.concat((JSON.parse(txt).php || []));
+  quote(value) { return `'${String(value).replace(/'/g, `'\\''`)}'`; }
+
+  alpineShell(command) { return `/bin/sh -c ${this.quote(command)}`; }
+
+  filePath(file) {
+    if (!file) return "";
+    let uri = file.uri || file.location || "";
+    if (!uri && file.filename && file.filename.startsWith("/")) uri = file.filename;
+    if (!uri || /^content:/i.test(uri)) return "";
+    try {
+      if (uri.startsWith("file://")) uri = decodeURIComponent(new URL(uri).pathname);
+      else uri = decodeURIComponent(uri);
+    } catch (_) {}
+    return uri;
+  }
+
+  activeFolder() {
+    const file = editorManager.activeFile;
+    let path = this.filePath(file);
+    if (!path && file?.location) path = file.location;
+    if (path && !path.endsWith("/")) path = path.slice(0, path.lastIndexOf("/"));
+    return path || "";
+  }
+
+  serverRoot() { return this.state.root || this.activeFolder(); }
+
+  async pickRoot() {
+    const result = await acode.require("fileBrowser")("folder", "Choose the PHP server document root", true);
+    this.state.root = this.filePath({ uri: result.url }) || result.url;
+    this.saveState(); this.refresh();
+  }
+
+  async startServer() {
+    const root = this.serverRoot();
+    if (!root) throw new Error("Choose a project folder or open a saved PHP file first. Some SAF/content:// locations cannot be mapped to the Alpine terminal.");
+    const ex = await this.getExecutor();
+    const port = Number(this.state.port) || 8080;
+    const command = `cd ${this.quote(root)} || exit 1; command -v php >/dev/null 2>&1 || { echo 'PHP is not installed. Open Help & dependencies for setup.'; exit 127; }; php -S 127.0.0.1:${port} -t ${this.quote(root)}`;
+    this.notice("PHP server", `Starting local PHP server on port ${port}…`, "info");
+    this.serverProcess = await ex.start(this.alpineShell(command), (type, data) => {
+      if (type === "exit") { this.serverRunning = false; this.serverProcess = null; this.refresh(); }
+      else if (/Address already in use|Failed to listen|No such file|not found/i.test(String(data))) this.notice("PHP server", String(data), "error");
+    }, true);
+    this.serverRunning = true; this.refresh();
+    setTimeout(() => this.loadPreview(), 700);
+  }
+
+  async stopServer() {
+    if (this.serverProcess && globalThis.Executor) await Executor.stop(this.serverProcess);
+    this.serverProcess = null; this.serverRunning = false; this.refresh();
+  }
+
+  async startMysql() {
+    const password = String(this.state.mysqlPassword || "");
+    if (!password.length) {
+      this.openSettings("mysql-settings");
+      return this.notice("Database password required", "Set a non-empty root password in PHP Workstation settings before starting MariaDB.", "warning");
     }
-    regSnips = list.map(x => ({ name: x.caption, tabTrigger: x.caption, content: x.snippet }));
-    snippetManager.register(regSnips, 'php');
-  } catch (e) { console.warn('PW snippets', e); }
-}
+    const ex = await this.getExecutor();
+    const port = Number(this.state.mysqlPort) || 3307;
+    const initPayload = btoa(unescape(encodeURIComponent(this.mysqlInitSql())));
+    const passwordPayload = btoa(unescape(encodeURIComponent(password)));
+    const command = `set -eu
+umask 077
+data="$HOME/.php-workstation/mysql"
+port=${port}
+db_os_user=$(id -un)
+mkdir -p "$data"
+if [ ! -d "$data/mysql" ]; then
+  if command -v mariadb-install-db >/dev/null 2>&1; then
+    mariadb-install-db --user="$db_os_user" --datadir="$data" --auth-root-authentication-method=normal --skip-test-db
+  elif command -v mysql_install_db >/dev/null 2>&1; then
+    mysql_install_db --user="$db_os_user" --datadir="$data" --auth-root-authentication-method=normal --skip-test-db
+  else
+    echo 'MariaDB initialization utility is not installed.' >&2
+    exit 127
+  fi
+fi
+command -v base64 >/dev/null 2>&1 || { echo 'base64 utility is not available.' >&2; exit 127; }
+printf '%s' '${initPayload}' | base64 -d > "$data/init.sql"
+chmod 600 "$data/init.sql"
+db_password=$(printf '%s' '${passwordPayload}' | base64 -d)
+if command -v mariadbd >/dev/null 2>&1; then
+  db_server=mariadbd
+elif command -v mysqld >/dev/null 2>&1; then
+  db_server=mysqld
+else
+  rm -f "$data/init.sql"
+  echo 'MariaDB server is not installed.' >&2
+  exit 127
+fi
+if command -v mariadb-admin >/dev/null 2>&1; then db_admin=mariadb-admin; else db_admin=mysqladmin; fi
+if command -v mariadb >/dev/null 2>&1; then db_client=mariadb; else db_client=mysql; fi
+socket="$data/mysql.sock"
+db_log="$data/startup.log"
+rm -f "$socket"
+# Bootstrap with TCP disabled so no passwordless/default root host is
+# reachable while the init file secures localhost and extra root hosts are removed.
+"$db_server" --user="$db_os_user" --datadir="$data" --socket="$socket" --skip-networking=1 --skip-log-error --init-file="$data/init.sql" >"$db_log" 2>&1 &
+bootstrap_pid=$!
+attempt=0
+ready=0
+while [ "$attempt" -lt 60 ]; do
+  if "$db_client" --batch --skip-column-names --socket="$socket" --user=root --password="$(printf '%s' '${passwordPayload}' | base64 -d)" -e 'SELECT 1' >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  attempt=$((attempt + 1))
+  sleep 1
+done
+if [ "$ready" -ne 1 ]; then
+  cat "$db_log" >&2 || true
+  kill "$bootstrap_pid" 2>/dev/null || true
+  wait "$bootstrap_pid" 2>/dev/null || true
+  rm -f "$data/init.sql"
+  echo 'MariaDB bootstrap did not accept the configured root password within 60 seconds.' >&2
+  exit 1
+fi
+db_password=$(printf '%s' '${passwordPayload}' | base64 -d)
+# Use MariaDB's own QUOTE() to safely make DROP USER statements for every
+# root host other than localhost, including unexpected hosts in existing data.
+cleanup_sql=$("$db_client" --batch --skip-column-names --socket="$socket" --user=root --password="$db_password" -e "SELECT CONCAT('DROP USER IF EXISTS ''root''@', QUOTE(Host), ';') FROM mysql.user WHERE User='root' AND Host <> 'localhost';")
+if [ -n "$cleanup_sql" ]; then
+  printf '%s\n' "$cleanup_sql" | "$db_client" --socket="$socket" --user=root --password="$db_password"
+fi
+extra_roots=$("$db_client" --batch --skip-column-names --socket="$socket" --user=root --password="$db_password" -e "SELECT COUNT(*) FROM mysql.user WHERE User='root' AND Host <> 'localhost';")
+if [ "$extra_roots" != "0" ]; then
+  echo 'Could not remove every MariaDB root account except root@localhost.' >&2
+  exit 1
+fi
+# Shut down the TCP-disabled bootstrap daemon before opening loopback TCP.
+"$db_admin" --socket="$socket" --user=root --password="$db_password" shutdown
+wait "$bootstrap_pid" 2>/dev/null || true
+rm -f "$data/init.sql" "$socket"
+# Explicitly override Alpine's common skip-networking default and run under an
+# explicit OS user. MariaDB remains bound only to the loopback interface.
+"$db_server" --user="$db_os_user" --datadir="$data" --socket="$socket" --port="$port" --bind-address=127.0.0.1 --skip-networking=0 --skip-log-error >"$db_log" 2>&1 &
+db_pid=$!
+attempt=0
+ready=0
+while [ "$attempt" -lt 60 ]; do
+  if "$db_client" --protocol=tcp --host=127.0.0.1 --port="$port" --user=root --password="$db_password" --batch --skip-column-names -e 'SELECT 1' >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  attempt=$((attempt + 1))
+  sleep 1
+done
+if [ "$ready" -ne 1 ]; then
+  cat "$db_log" >&2 || true
+  kill "$db_pid" 2>/dev/null || true
+  wait "$db_pid" 2>/dev/null || true
+  echo 'MariaDB did not enable authenticated loopback TCP within 60 seconds.' >&2
+  exit 1
+fi
+rm -f "$data/init.sql"
+echo "MariaDB ready on 127.0.0.1:$port; root@localhost password verified and other root accounts removed."
+wait "$db_pid"
+exit $?`;
+    this.mysqlProcess = await ex.start(this.alpineShell(command), (type, output) => {
+      if (type === "exit") { this.mysqlRunning = false; this.mysqlProcess = null; this.refresh(); }
+      else if (/error|failed|unknown option|command not found/i.test(String(output))) this.notice("MySQL / MariaDB", String(output), "warning");
+    }, true);
+    this.mysqlRunning = true; this.refresh();
+    this.notice("MySQL / MariaDB", `Starting database engine on localhost:${port}. First startup may take a little longer.`, "info");
+  }
 
-// ---- gear menus ----
-async function pickRoot() {
-  const r = await select('Server root', [['pick', 'Browse folder'], ['type', 'Type path (/sdcard/...)'], ['active', (cfg.useActive ? '✓ ' : '') + 'Use active file folder']]);
-  if (r === 'pick') { const d = await fileBrowser('folder', 'Select project root'); const p = toAlpine(d.url); if (!p) return toast('Cannot map folder; type path instead', 3000); cfg.root = p; cfg.useActive = false; }
-  if (r === 'type') { const v = await prompt('Root path', cfg.root || '/sdcard', 'text'); if (v) { cfg.root = v; cfg.useActive = false; } }
-  if (r === 'active') cfg.useActive = !cfg.useActive;
-  saveCfg(); renderDash();
-}
-async function serverMenu() {
-  const r = await select('Server settings', [['port', 'Port: ' + cfg.port], ['root', 'Document root'], ['hot', 'Hot reload: ' + (cfg.hot ? 'on' : 'off')], ['sec', 'Hot reload interval: ' + cfg.hotSec + 's'], ['dev', 'DevTools (Eruda): ' + cfg.devtools], ['log', 'View server log']]);
-  if (r === 'port') { const v = await prompt('Port', String(cfg.port), 'number'); if (v) cfg.port = +v; }
-  if (r === 'root') return pickRoot();
-  if (r === 'hot') cfg.hot = !cfg.hot;
-  if (r === 'sec') { const v = await prompt('Seconds', String(cfg.hotSec), 'number'); if (v) cfg.hotSec = +v; }
-  if (r === 'dev') cfg.devtools = cfg.devtools === 'off' ? 'eruda' : 'off';
-  if (r === 'log') return showLog('server');
-  saveCfg(); renderDash();
-  if (st.server && ['port', 'dev'].includes(r)) toast('Restart the server to apply', 2500);
-}
-async function sqlMenu() {
-  const r = await select('MySQL settings', [['login', 'Login required: ' + (cfg.sqlLogin ? 'yes' : 'no')], ['user', 'Default user: ' + cfg.sqlUser], ['pass', 'Password'], ['test', 'Test connection'], ['grants', 'Reset grants'], ['log', 'Open log']]);
-  if (r === 'login') cfg.sqlLogin = !cfg.sqlLogin;
-  if (r === 'user') { const v = await prompt('User', cfg.sqlUser, 'text'); if (v) cfg.sqlUser = v; }
-  if (r === 'pass') { const v = await prompt('Password', cfg.sqlPass, 'text'); if (v !== null && v !== undefined) cfg.sqlPass = v; }
-  saveCfg();
-  if (r === 'test') return testSql();
-  if (r === 'grants' || r === 'login' || r === 'pass') { if (st.sql) { await applyGrants(r !== 'grants'); await ensureFiles(); } }
-  if (r === 'log') return showLog('mysql');
-}
-async function adminerMenu() {
-  const r = await select('Adminer settings', [['own', 'Own user: ' + (cfg.adminerOwn ? 'yes' : 'use MySQL login')], ['au', 'Adminer user'], ['ap', 'Adminer password'], ['br', 'Prefer browser: ' + (cfg.adminerBrowser ? 'yes' : 'no')], ['re', 'Re-download Adminer'], ['cl', 'Clear sessions']]);
-  if (r === 'own') cfg.adminerOwn = !cfg.adminerOwn;
-  if (r === 'au') { const v = await prompt('User', cfg.adminerUser, 'text'); if (v) cfg.adminerUser = v; }
-  if (r === 'ap') { const v = await prompt('Password', cfg.adminerPass, 'text'); if (v !== null && v !== undefined) cfg.adminerPass = v; }
-  if (r === 'br') cfg.adminerBrowser = !cfg.adminerBrowser;
-  saveCfg();
-  if (r === 're') { const l = logPage('Adminer'); await stream('wget -O /opt/adminer/adminer.php https://www.adminer.org/latest-mysql.php && echo ok', d => l.add(d)); }
-  if (r === 'cl') { await sh('rm -rf /tmp/sess_* 2>/dev/null; true'); toast('Sessions cleared'); }
-  await ensureFiles();
-}
+  mysqlInitSql() {
+    const password = String(this.state.mysqlPassword || "");
+    const escaped = password.replace(/\\/g, "\\\\").replace(/\0/g, "\\0").replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/'/g, "''");
+    return `CREATE USER IF NOT EXISTS 'root'@'localhost' IDENTIFIED BY '${escaped}';\nALTER USER 'root'@'localhost' IDENTIFIED BY '${escaped}';\nFLUSH PRIVILEGES;\n`;
+  }
 
-// ---- dashboard ----
-let dashEl = null;
-let statusTimer = null, lintOff = null;
-function bindLintListeners() {
-  const off = [];
-  try {
-    const ed = editorManager.editor;
-    if (ed && typeof ed.on === 'function') {
-      ed.on('change', lintSoon);
-      off.push(() => { try { ed.off('change', lintSoon); } catch (e) {} });
-    } else if (typeof editorManager.on === 'function') {
-      editorManager.on('update', lintSoon);
-      off.push(() => { try { editorManager.off('update', lintSoon); } catch (e) {} });
+  async stopMysql() {
+    if (this.mysqlProcess && globalThis.Executor) await Executor.stop(this.mysqlProcess);
+    this.mysqlProcess = null; this.mysqlRunning = false; this.refresh();
+  }
+
+  async openAdminer() {
+    const ex = await this.getExecutor();
+    const dir = "$HOME/.php-workstation/adminer";
+    const port = Number(this.state.adminerPort) || 8081;
+    const downloadCommand = `set -eu
+dir="$HOME/.php-workstation/adminer"
+expected='${ADMINER_SHA256}'
+url='${ADMINER_URL}'
+mkdir -p "$dir"
+command -v curl >/dev/null 2>&1 || { echo 'Install curl first.' >&2; exit 127; }
+command -v sha256sum >/dev/null 2>&1 || { echo 'sha256sum is required to verify Adminer.' >&2; exit 127; }
+current=''
+if [ -s "$dir/index.php" ]; then current=$(sha256sum "$dir/index.php" | awk '{print $1}'); fi
+if [ "$current" != "$expected" ]; then
+  tmp="$dir/adminer-${ADMINER_VERSION}-en.php.tmp"
+  rm -f "$tmp"
+  curl --fail --location --retry 2 --connect-timeout 15 --max-time 180 "$url" -o "$tmp"
+  actual=$(sha256sum "$tmp" | awk '{print $1}')
+  if [ "$actual" != "$expected" ]; then
+    rm -f "$tmp"
+    echo 'Adminer SHA-256 verification failed; refusing to install the file.' >&2
+    exit 1
+  fi
+  mv "$tmp" "$dir/index.php"
+fi
+echo 'Adminer ${ADMINER_VERSION} SHA-256 verified; ready'`;
+    const downloaded = await ex.execute(this.alpineShell(downloadCommand), true);
+    if (!String(downloaded).includes("ready")) throw new Error("Adminer download could not be verified. Check network access and curl availability in the Alpine terminal.");
+    if (!this.adminerRunning) {
+      this.adminerProcess = await ex.start(this.alpineShell(`cd ${dir} && php -S 127.0.0.1:${port} -t ${dir}`), (type) => {
+        if (type === "exit") { this.adminerRunning = false; this.adminerProcess = null; this.refresh(); }
+      }, true);
+      this.adminerRunning = true; this.refresh();
+      await new Promise((resolve) => setTimeout(resolve, 500));
     }
-  } catch (e) {}
-  try {
-    editorManager.on('switch-file', lintSoon);
-    off.push(() => { try { editorManager.off('switch-file', lintSoon); } catch (e) {} });
-  } catch (e) {}
-  return () => off.forEach(f => { try { f(); } catch (e) {} });
-}
-const dot = on => `<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${on ? '#2ecc71' : '#888'};margin-right:6px"></span>`;
-function renderDash() {
-  if (!dashEl) return;
-  const card = (title, on, body) => `<div style="margin:8px;padding:10px;border-radius:8px;background:var(--secondary-color);border:1px solid var(--border-color)"><div style="font-weight:bold;margin-bottom:8px">${dot(on)}${title}</div>${body}</div>`;
-  const btn = (a, t) => `<button data-act="${a}" style="margin:2px;padding:7px 10px;border:0;border-radius:5px;background:var(--primary-color);color:var(--primary-text-color)">${t}</button>`;
-  const missing = Object.entries(st.dep).filter(([, v]) => !v).map(([k]) => k);
-  dashEl.innerHTML = `<div style="padding:6px 8px;font-weight:bold">PHP Workstation</div>
-${missing.length ? card('Setup needed', false, `<div style="font-size:12px;margin-bottom:6px">Missing: ${missing.join(', ')}</div>${btn('install', 'Install / Check')}`) : ''}
-${card('Apache / PHP server', st.server, `<div style="font-size:12px;opacity:.8;margin-bottom:6px;word-break:break-all" data-act="root">Root: ${cfg.useActive ? 'active file folder' : (cfg.root || 'tap to choose')}</div>
-${btn(st.server ? 'srvstop' : 'srvstart', st.server ? 'Stop' : 'Start')}${btn('srvapp', 'Open in App')}${btn('srvweb', 'Browser')}${btn('srvset', '⚙')}`)}
-${card('MySQL engine', st.sql, `${btn(st.sql ? 'sqlstop' : 'sqlstart', st.sql ? 'Stop' : 'Start')}${btn('sqlset', '⚙')}`)}
-${card('phpMyAdmin / Adminer', st.pma || st.adm, `${btn('pmaapp', 'phpMyAdmin')}${btn('pmaweb', 'pMA ↗')}${btn('admapp', 'Adminer')}${btn('admweb', 'Adm ↗')}${btn('admset', '⚙')}`)}
-${card('Tools', false, `${btn('run', 'Run file')}${btn('fmt', 'Format')}${btn('lint', 'Lint now')}${btn('install', 'Install / Check')}`)}`;
-}
-async function dashClick(e) {
-  const a = e.target.closest('[data-act]'); if (!a) return;
-  if (a.dataset.act === 'install') toast('Starting setup...', 1500);
-  try {
-    switch (a.dataset.act) {
-      case 'install': return install();
-      case 'root': return pickRoot();
-      case 'srvstart': return startServer();
-      case 'srvstop': return stopSvc('server');
-      case 'srvapp': return openWeb(cfg.port, true);
-      case 'srvweb': return openWeb(cfg.port, false);
-      case 'srvset': return serverMenu();
-      case 'sqlstart': return startSql();
-      case 'sqlstop': return stopSql();
-      case 'sqlset': return sqlMenu();
-      case 'pmaapp': case 'pmaweb': if (!st.pma) await startWeb('pma', '/usr/share/webapps/phpmyadmin', PMA_PORT); return openWeb(PMA_PORT, a.dataset.act === 'pmaapp');
-      case 'admapp': case 'admweb': if (!st.adm) await startWeb('adm', '/opt/adminer', ADM_PORT); return openWeb(ADM_PORT, a.dataset.act === 'admapp' && !cfg.adminerBrowser);
-      case 'admset': return adminerMenu();
-      case 'run': return runFile();
-      case 'fmt': return formatPhp();
-      case 'lint': return lint();
+    const url = `http://127.0.0.1:${port}/`;
+    if (this.state.preferBrowser) window.open(url, "_blank");
+    else this.loadUrl(url);
+  }
+
+  async testMysql() {
+    const ex = await this.getExecutor();
+    const password = String(this.state.mysqlPassword || "");
+    if (!password.length) return this.notice("Database password required", "Set the root password in PHP Workstation settings first.", "warning");
+    const passwordPayload = btoa(unescape(encodeURIComponent(password)));
+    const command = `db_password=$(printf '%s' '${passwordPayload}' | base64 -d); if command -v mariadb-admin >/dev/null 2>&1; then mariadb-admin ping -h 127.0.0.1 -P ${Number(this.state.mysqlPort) || 3307} -u root --password="$db_password" --silent 2>&1; else mysqladmin ping -h 127.0.0.1 -P ${Number(this.state.mysqlPort) || 3307} -u root --password="$db_password" 2>&1; fi`;
+    const result = await ex.execute(this.alpineShell(command), true);
+    this.notice("Database connection", result || "Connection test completed.", /alive|mysqld is alive/i.test(result) ? "success" : "warning");
+  }
+
+  loadUrl(url) {
+    const frame = this.container?.querySelector("#pw-frame");
+    const label = this.container?.querySelector("#pw-preview-url");
+    if (frame) frame.src = url;
+    if (label) label.textContent = url;
+  }
+
+  async loadPreview() {
+    if (!this.serverRunning) return this.notice("Preview", "Start the PHP server first.", "warning");
+    const url = `http://127.0.0.1:${Number(this.state.port) || 8080}/`;
+    this.loadUrl(url);
+  }
+
+  openExternal() {
+    if (!this.serverRunning) return this.notice("Preview", "Start the PHP server first.", "warning");
+    window.open(`http://127.0.0.1:${Number(this.state.port) || 8080}/`, "_blank");
+  }
+
+  history(direction) {
+    const frame = this.container?.querySelector("#pw-frame");
+    try { direction < 0 ? frame.contentWindow.history.back() : frame.contentWindow.history.forward(); } catch (_) { this.notice("Preview", "Navigation is available after a page loads.", "info"); }
+  }
+
+  setDeviceWidth(desktop) {
+    const wrap = this.container?.querySelector("#pw-frame-wrap");
+    wrap?.classList.toggle("desktop", desktop);
+    this.container?.querySelectorAll(".pw-device").forEach((button) => button.classList.toggle("selected", button.dataset.action === (desktop ? "desktop-width" : "mobile-width")));
+  }
+
+  configureReload() {
+    clearInterval(this.reloadTimer);
+    if (!this.state.hotReload || !this.serverRunning) return;
+    const delay = Math.max(1, Math.min(30, Number(this.state.reloadSeconds) || 2)) * 1000;
+    this.reloadTimer = setInterval(() => {
+      const frame = this.container?.querySelector("#pw-frame");
+      if (frame?.src) { try { frame.contentWindow.location.reload(); } catch (_) { frame.src = frame.src; } }
+    }, delay);
+  }
+
+  async runCurrentFile() {
+    const file = editorManager.activeFile;
+    const path = this.filePath(file);
+    if (!path || !/\.php$/i.test(path)) throw new Error("Open a saved .php file first. Files in unsaved tabs or SAF-only storage cannot be passed to the Alpine runtime.");
+    if (file.isUnsaved) throw new Error("Save the active file before running it.");
+    const ex = await this.getExecutor();
+    const termApi = acode.require("terminal");
+    const terminal = await termApi.createServer({ name: `PHP · ${file.filename || "script"}` });
+    const folder = path.slice(0, path.lastIndexOf("/")) || ".";
+    await termApi.write(terminal.id, `cd ${this.quote(folder)} && php ${this.quote(path)}\r`);
+  }
+
+  async lintActiveFile() {
+    const file = editorManager.activeFile;
+    const path = this.filePath(file);
+    if (!path || !/\.php$/i.test(path)) throw new Error("Open a saved .php file first to use PHP's syntax checker.");
+    if (file.isUnsaved) throw new Error("Save the active file before running php -l.");
+    const ex = await this.getExecutor();
+    const output = await ex.execute(this.alpineShell(`php -l ${this.quote(path)} 2>&1`), true);
+    this.showLintResult(output || "No output from php -l.", /No syntax errors detected/i.test(output));
+  }
+
+  updateLiveLint() {
+    if (!this.container || this.state.linterMode !== "live") return;
+    const view = editorManager.editor;
+    if (!view?.state?.doc) return;
+    const text = view.state.doc.toString();
+    const diagnostics = this.basicLint(text);
+    if (diagnostics.length) this.showLintResult(`Editor checks (not a replacement for php -l):\n${diagnostics.join("\n")}`, false);
+    else this.showLintResult("Editor checks: no unmatched brackets or unclosed strings detected.", true);
+  }
+
+  basicLint(text) {
+    const errors = [];
+    if (text.trim() && !text.includes("<?")) errors.push("No PHP opening tag (<?php) found.");
+    const stack = [];
+    let quote = "", escape = false, line = 1, comment = "";
+    const pairs = { "(": ")", "[": "]", "{": "}" };
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i], next = text[i + 1];
+      if (ch === "\n") line++;
+      if (comment === "line") { if (ch === "\n") comment = ""; continue; }
+      if (comment === "block") { if (ch === "*" && next === "/") { comment = ""; i++; } continue; }
+      if (quote) { if (escape) escape = false; else if (ch === "\\") escape = true; else if (ch === quote) quote = ""; continue; }
+      if (ch === "/" && next === "/") { comment = "line"; i++; continue; }
+      if (ch === "#") { comment = "line"; continue; }
+      if (ch === "/" && next === "*") { comment = "block"; i++; continue; }
+      if (ch === "'" || ch === '"' || ch === "`") { quote = ch; continue; }
+      if (pairs[ch]) stack.push({ ch, line });
+      else if ([")", "]", "}"].includes(ch)) {
+        const top = stack.pop();
+        if (!top || pairs[top.ch] !== ch) { errors.push(`Unexpected ${ch} near line ${line}.`); break; }
+      }
     }
-  } catch (err) { alertBox('PHP Workstation error', String(err && err.stack || err)); }
+    if (quote) errors.push("Unclosed string literal.");
+    if (stack.length && errors.length < 3) errors.push(`Unclosed ${stack[stack.length - 1].ch} opened near line ${stack[stack.length - 1].line}.`);
+    return errors.slice(0, 3);
+  }
+
+  showLintResult(message, good) {
+    const status = this.container?.querySelector("#pw-lint-status");
+    const box = this.container?.querySelector("#pw-lint-result");
+    if (status) { status.textContent = good ? "No issues found" : "Review needed"; status.style.color = good ? "#62d9ae" : "#ffc66d"; }
+    if (box) { box.hidden = false; box.textContent = message; }
+  }
+
+  async formatActiveFile() {
+    const view = editorManager.editor;
+    if (!view) throw new Error("No active editor.");
+    const output = await this.formatText(view.state.doc.toString(), editorManager.activeFile?.filename || "file.php");
+    view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: output } });
+    this.notice("Formatter", "Formatted with Prettier PHP plugin.", "success");
+  }
+
+  async formatText(text, filename) {
+    const ex = await this.getExecutor();
+    const input = btoa(unescape(encodeURIComponent(text)));
+    const config = this.state.prettierConfig ? ` --config ${this.quote(this.filePath({ uri: this.state.prettierConfig }) || this.state.prettierConfig)}` : "";
+    const cmd = `command -v prettier >/dev/null 2>&1 || { echo 'Prettier is not installed' >&2; exit 127; }; printf '%s' '${input}' | base64 -d | prettier --plugin=prettier-plugin-php --stdin-filepath ${this.quote(filename)}${config}`;
+    try { return await ex.execute(this.alpineShell(cmd), true); }
+    catch (error) { throw new Error("Prettier PHP formatter is unavailable. In Acode's Alpine terminal, install Node.js, prettier, and prettier-plugin-php; then try again. Details: " + (error?.message || error)); }
+  }
+
+  async showSnippets() {
+    if (!this.state.snippetsEnabled) return this.notice("Snippets", "PHP snippets are disabled in plugin settings.", "info");
+    const custom = await this.readCustomSnippets();
+    const all = [...BUILTIN_SNIPPETS, ...custom];
+    const select = acode.require("select");
+    const chosen = await select("Insert PHP snippet", all.map((s) => [s.caption, `${s.caption} — ${s.meta || "custom"}`]));
+    if (!chosen) return;
+    const snippet = all.find((s) => s.caption === chosen);
+    if (snippet) this.insertSnippet(snippet.snippet);
+  }
+
+  insertSnippet(source) {
+    const view = editorManager.editor;
+    if (!view) return this.notice("Snippets", "Open an editor tab first.", "warning");
+    const marker = source.indexOf("$0");
+    const render = (value) => value.replace(/\$\{\d+:([^}]+)\}/g, "$1").replace(/\$\{\d+\}/g, "").replace(/\$\d+/g, "");
+    const text = render(source);
+    const cursor = marker >= 0 ? render(source.slice(0, marker)).length : text.length;
+    const sel = view.state.selection.main;
+    view.dispatch({ changes: { from: sel.from, to: sel.to, insert: text }, selection: { anchor: sel.from + cursor } });
+    view.focus();
+  }
+
+  async ensureSnippetFile() {
+    if (!this.state.snippetsFolder) return;
+    const fs = acode.require("fs");
+    const dir = await fs(this.state.snippetsFolder);
+    const entries = await dir.lsDir();
+    if (entries.some((item) => item.name === "php_snippets.json")) return;
+    const fileUrl = await dir.createFile("php_snippets.json", JSON.stringify({ php: [{ caption: "myfunc", snippet: "function myFunc() {\n\t$0\n}", meta: "snippet" }] }, null, 2));
+    this.notice("Custom snippets", `Snippet file ready: ${fileUrl}`, "success");
+  }
+
+  async readCustomSnippets() {
+    if (!this.state.snippetsFolder) return [];
+    try {
+      const fs = acode.require("fs");
+      const folder = await fs(this.state.snippetsFolder);
+      const entries = await folder.lsDir();
+      const entry = entries.find((item) => item.name === "php_snippets.json");
+      if (!entry) return [];
+      const file = await fs(entry.url);
+      const raw = await file.readFile("utf8");
+      const data = JSON.parse(raw);
+      return Array.isArray(data) ? data : (data.php || []);
+    } catch (error) { console.warn("Custom snippets could not be read", error); return []; }
+  }
+
+  async openSettings(action) {
+    const overlay = this.container?.querySelector("#pw-settings-overlay");
+    if (!overlay) return;
+    this.settingsDraft = { ...this.state };
+    overlay.querySelectorAll("[data-setting]").forEach((input) => {
+      const key = input.dataset.setting;
+      if (input.type === "checkbox") input.checked = Boolean(this.settingsDraft[key]);
+      else input.value = this.settingsDraft[key] ?? "";
+    });
+    overlay.querySelectorAll("[data-setting-path]").forEach((label) => {
+      label.textContent = this.settingsDraft[label.dataset.settingPath] || "Not set";
+    });
+    this.container.scrollTop = 0;
+    overlay.style.height = `${this.container.clientHeight}px`;
+    overlay.style.maxHeight = `${this.container.clientHeight}px`;
+    overlay.hidden = false;
+    overlay.scrollTop = 0;
+  }
+
+  closeSettings() {
+    const overlay = this.container?.querySelector("#pw-settings-overlay");
+    if (overlay) overlay.hidden = true;
+    this.settingsDraft = null;
+  }
+
+  async pickSettingsPath(key, isFile) {
+    const title = isFile ? "Choose a Prettier configuration file" : `Choose ${key === "root" ? "the PHP document root" : "the custom snippets folder"}`;
+    const result = await acode.require("fileBrowser")(isFile ? "file" : "folder", title, true);
+    if (!result?.url) return;
+    this.settingsDraft = this.settingsDraft || { ...this.state };
+    this.settingsDraft[key] = this.filePath({ uri: result.url }) || result.url;
+    const label = this.container?.querySelector(`[data-setting-path="${key}"]`);
+    if (label) label.textContent = this.settingsDraft[key];
+  }
+
+  savePanelSettings() {
+    const overlay = this.container?.querySelector("#pw-settings-overlay");
+    if (!overlay || !this.settingsDraft) return;
+    const next = { ...this.settingsDraft };
+    overlay.querySelectorAll("[data-setting]").forEach((input) => {
+      const key = input.dataset.setting;
+      next[key] = input.type === "checkbox" ? input.checked : input.value;
+    });
+    const boundedNumber = (key, min, max) => {
+      const value = Number(next[key]);
+      if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${key} must be a whole number from ${min} to ${max}.`);
+      next[key] = value;
+    };
+    try {
+      boundedNumber("port", 1, 65535);
+      boundedNumber("mysqlPort", 1, 65535);
+      boundedNumber("adminerPort", 1, 65535);
+      boundedNumber("reloadSeconds", 1, 30);
+    } catch (error) { return this.notice("Invalid setting", error.message, "warning"); }
+    const oldSnippetsFolder = this.state.snippetsFolder;
+    this.state = { ...this.state, ...next };
+    this.saveState();
+    this.configureReload();
+    if (this.state.snippetsFolder && this.state.snippetsFolder !== oldSnippetsFolder) {
+      this.ensureSnippetFile().catch((error) => this.notice("Custom snippets", error.message, "warning"));
+    }
+    this.refresh();
+    this.closeSettings();
+    this.notice("Settings saved", "Your PHP Workstation settings have been saved.", "success");
+  }
+
+  phpMyAdminInfo() {
+    this.notice("phpMyAdmin", "phpMyAdmin is not bundled in this first release because it is a large dependency with extra PHP extensions. Adminer is the lightweight database GUI included here. You can still run an existing phpMyAdmin install by serving its folder with PHP.", "info");
+  }
+
+  showHelp() {
+    const message = `This plugin runs commands in Acode's Alpine terminal environment. Install packages there first if missing:\n\napk update\napk add php php-cli php-mysqli mariadb mariadb-client curl nodejs npm\nnpm install -g prettier prettier-plugin-php\n\nPHP server/MySQL require a terminal environment that shares access to your project files. Some Android SAF/content:// providers cannot be mapped into Alpine; copy projects into shared Acode storage if needed. Adminer is downloaded only when you tap Open Adminer. Database services are local to this device; do not expose them to public networks.`;
+    this.notice("Runtime & dependencies", message, "info");
+  }
+
+  notice(title, message, type = "info") {
+    if (typeof acode.pushNotification === "function") acode.pushNotification(title, message, { type, autoClose: type !== "error" });
+    else acode.alert(title, message);
+  }
+
+  destroy() {
+    clearInterval(this.reloadTimer); clearTimeout(this.lintTimer);
+    try { editorManager.off("file-content-changed", this.editorHandler); } catch (_) {}
+    try { this.sidebar?.remove(APP_ID); } catch (_) {}
+    try { document.getElementById("php-workstation-sidebar-icon-style")?.remove(); } catch (_) {}
+    try { document.getElementById("php-workstation-main-css")?.remove(); } catch (_) {}
+    try { this.commands?.removeCommand(`${PLUGIN_ID}.open`); } catch (_) {}
+    try { acode.unregisterFormatter(PLUGIN_ID); } catch (_) {}
+    for (const pid of [this.serverProcess, this.mysqlProcess, this.adminerProcess]) {
+      try { if (pid && globalThis.Executor) Executor.stop(pid); } catch (_) {}
+    }
+  }
+
+  registerFormatter() {
+    acode.registerFormatter(PLUGIN_ID, ["php"], async () => {
+      const view = editorManager.editor;
+      if (!view) return;
+      const output = await this.formatText(view.state.doc.toString(), editorManager.activeFile?.filename || "file.php");
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: output } });
+    }, "PHP Workstation (Prettier PHP)");
+  }
 }
 
-// ---- init ----
-const style = document.createElement('style');
-style.textContent = `.pw-icon{background:center/22px no-repeat url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><ellipse cx='12' cy='12' rx='11' ry='6.5' fill='%23777bb3'/><text x='12' y='15' font-size='8' font-weight='bold' text-anchor='middle' fill='white' font-family='sans-serif'>php</text></svg>")}`;
-
-A.setPluginInit(ID, async () => {
-  if (!appSettings.value[ID]) { appSettings.value[ID] = Object.assign({}, DEF_SET); appSettings.update(false); }
-  document.head.appendChild(style);
-  sidebarApps.add('pw-icon', ID, 'PHP Workstation', el => {
-    dashEl = el; el.style.overflow = 'auto'; el.onclick = dashClick; renderDash(); refreshStatus();
+const plugin = new PHPWorkstation();
+if (globalThis.acode) {
+  const allSettings = acode.require("settings").value || {};
+  const savedSettings = allSettings[PLUGIN_ID] || allSettings[LEGACY_PLUGIN_ID] || DEFAULTS;
+  plugin.state = { ...DEFAULTS, ...savedSettings };
+  delete plugin.state.mysqlLoginRequired;
+  delete plugin.state.mysqlUser;
+  acode.setPluginInit(PLUGIN_ID, async (baseUrl, page, options) => plugin.init(baseUrl, page, options), {
+    list: plugin.settingItems(),
+    cb: (key, value) => plugin.onSettingChange(key, value),
   });
-  try { A.registerFormatter(ID, ['php'], formatPhp, 'PHP (Prettier)'); } catch (e) { console.warn(e); }
-  await loadSnippets();
-  if (!lintOff) lintOff = bindLintListeners();
-  if (!statusTimer) statusTimer = setInterval(() => { if (dashEl && dashEl.offsetParent) refreshStatus(); }, 5000);
-  refreshStatus();
-}, {
-  list: [
-    { key: 'enabled', text: 'Enable plugin', checkbox: S().enabled !== false },
-    { key: 'linter', text: 'Linter mode', value: S().linter, select: ['gutter', 'inline', 'both', 'off'] },
-    { key: 'snippets', text: 'Built-in snippets', checkbox: S().snippets !== false },
-    { key: 'customSnippets', text: 'Custom snippets', checkbox: !!S().customSnippets },
-    { key: 'customSnippetsFolder', text: 'Custom snippets folder', info: 'Folder where php_snippets.json is created/read (file:// or content:// URL).', value: S().customSnippetsFolder, prompt: 'Folder URL', promptType: 'text' },
-    { key: 'prettier', text: 'Prettier JSON rules', info: 'e.g. {"tabWidth":2,"singleQuote":false}', value: S().prettier, prompt: 'JSON', promptType: 'text' }
-  ],
-  cb: (k, v) => { appSettings.value[ID][k] = v; appSettings.update(); loadSnippets(); }
-});
-
-A.setPluginUnmount(ID, () => {
-  if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
-  if (lintTimer) { clearTimeout(lintTimer); lintTimer = null; }
-  if (lintOff) { try { lintOff(); } catch (e) {} lintOff = null; }
-  try { applyCmDiagnostics(null); } catch (e) {}
-  try { sidebarApps.remove(ID); } catch (e) {}
-  dashEl = null;
-  try { A.unregisterFormatter && A.unregisterFormatter(ID); } catch (e) {}
-  try {
-    const { snippetManager } = ace.require('ace/snippets');
-    if (regSnips.length) { snippetManager.unregister(regSnips, 'php'); regSnips = []; }
-  } catch (e) {}
-  try { style.remove(); } catch (e) {}
-});
+  acode.setPluginUnmount(PLUGIN_ID, () => plugin.destroy());
+}
 })();
